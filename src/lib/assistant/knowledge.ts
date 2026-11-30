@@ -1,10 +1,12 @@
 /**
  * Base de conocimiento y reglas del asistente del portal del inversor.
  *
- * Este texto es FIJO a propósito: va primero en el prompt y se cachea, así
- * cada consulta paga sólo una fracción de su costo. Nada que cambie entre
- * usuarios o entre días puede ir acá (fechas, tasas, datos de la cuenta):
- * eso va en el bloque de contexto que arma `context.ts` en cada pedido.
+ * Este texto es FIJO a propósito y va primero en las instrucciones: un prefijo
+ * idéntico entre consultas es lo que aprovecha la caché implícita de Gemini
+ * (en 3.8 Flash se activa a partir de 4.096 tokens de prefijo; hoy este bloque
+ * queda por debajo, así que la caché todavía no aplica). Nada que cambie entre
+ * usuarios o entre días puede ir acá (fechas, tasas, datos de la cuenta): eso
+ * va en el bloque de contexto que arma `context.ts` en cada pedido.
  *
  * Si cambia una regla del sistema (mínimos, días de bloqueo, pasos del
  * alta), hay que actualizarla también acá: el asistente sólo sabe lo que

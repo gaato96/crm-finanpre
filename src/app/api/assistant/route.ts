@@ -1,11 +1,10 @@
-import Anthropic from '@anthropic-ai/sdk'
 import { NextRequest, NextResponse } from 'next/server'
 import { getCurrentRole, getServiceClient } from '@/lib/auth-guard'
 import { ASSISTANT_SYSTEM_PROMPT } from '@/lib/assistant/knowledge'
 import { buildAssistantContext } from '@/lib/assistant/context'
 
 /**
- * Asistente del portal del inversor.
+ * Asistente del portal del inversor, con Google Gemini.
  *
  * Responde sólo sobre el funcionamiento de RENDIMAX (lo define el prompt de
  * `knowledge.ts`). Barreras de este lado, que el navegador no puede saltear:
@@ -15,16 +14,19 @@ import { buildAssistantContext } from '@/lib/assistant/context'
  *   - tamaño máximo de cada mensaje y del historial;
  *   - el contexto de la cuenta lo arma el servidor, nunca el navegador.
  *
- * La respuesta se transmite en partes (streaming) como texto plano, para que
- * el inversor vea la respuesta escribiéndose en vez de esperar en blanco.
+ * Usa el endpoint REST `streamGenerateContent` (respuesta en partes, SSE), el
+ * mismo formato que ya usa el scoring crediticio. La respuesta se reenvía al
+ * navegador como texto plano a medida que llega.
  */
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 60
 
-const MODEL = 'claude-opus-5-5'
+/** Modelo de Gemini. Se puede cambiar por entorno sin tocar código. */
+const MODEL = process.env.GEMINI_ASSISTANT_MODEL || 'gemini-3.8-flash'
+const ENDPOINT = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`
 
-/** Mensajes por inversor por día. Se puede ajustar sin tocar código. */
+/** Mensajes por inversor por día. */
 const DAILY_LIMIT = Math.max(1, Number(process.env.ASSISTANT_DAILY_LIMIT) || 30)
 const MAX_MESSAGE_CHARS = 1500
 const MAX_HISTORY_MESSAGES = 16
@@ -33,17 +35,31 @@ const MAX_HISTORY_CHARS = 16_000
 const REFUSAL_TEXT =
   'Disculpá, no puedo ayudarte con eso. Puedo responder dudas sobre tus inversiones, plazos, retiros, la firma de contratos o tus documentos en RENDIMAX.'
 
-const client = process.env.ANTHROPIC_API_KEY ? new Anthropic() : null
+/** Motivos de corte por filtros de seguridad de Gemini: se responde con la negativa estándar. */
+const BLOCKED_FINISH_REASONS = new Set([
+  'SAFETY',
+  'PROHIBITED_CONTENT',
+  'BLOCKLIST',
+  'SPII',
+  'RECITATION',
+])
+
+interface GeminiContent {
+  role: 'user' | 'model'
+  parts: { text: string }[]
+}
 
 /** Normaliza el historial que manda el navegador: sólo texto, alternado y acotado. */
-function sanitizeHistory(raw: unknown): Anthropic.Beta.BetaMessageParam[] | { error: string } {
+function sanitizeHistory(raw: unknown): GeminiContent[] | { error: string } {
   if (!Array.isArray(raw) || raw.length === 0) return { error: 'No se recibió ninguna consulta.' }
 
-  const cleaned: Anthropic.Beta.BetaMessageParam[] = []
+  const cleaned: { role: 'user' | 'model'; text: string }[] = []
   for (const item of raw.slice(-MAX_HISTORY_MESSAGES)) {
-    const role = (item as { role?: unknown })?.role
+    const rawRole = (item as { role?: unknown })?.role
     const content = (item as { content?: unknown })?.content
-    if ((role !== 'user' && role !== 'assistant') || typeof content !== 'string') continue
+    // El navegador habla de "assistant"; Gemini llama "model" a sus turnos
+    const role = rawRole === 'user' ? 'user' : rawRole === 'assistant' ? 'model' : null
+    if (!role || typeof content !== 'string') continue
     const text = content.trim()
     if (!text) continue
     if (role === 'user' && text.length > MAX_MESSAGE_CHARS) {
@@ -51,11 +67,8 @@ function sanitizeHistory(raw: unknown): Anthropic.Beta.BetaMessageParam[] | { er
     }
     // Dos mensajes seguidos del mismo rol se unen en uno
     const last = cleaned[cleaned.length - 1]
-    if (last && last.role === role) {
-      last.content = `${last.content as string}\n\n${text}`
-    } else {
-      cleaned.push({ role, content: text.slice(0, 4000) })
-    }
+    if (last && last.role === role) last.text = `${last.text}\n\n${text}`
+    else cleaned.push({ role, text: text.slice(0, 4000) })
   }
 
   // Tiene que empezar y terminar con el inversor
@@ -65,22 +78,20 @@ function sanitizeHistory(raw: unknown): Anthropic.Beta.BetaMessageParam[] | { er
   }
 
   // Si el historial es largo, se descartan los turnos más viejos
-  let total = cleaned.reduce((s, m) => s + (m.content as string).length, 0)
+  let total = cleaned.reduce((s, m) => s + m.text.length, 0)
   while (total > MAX_HISTORY_CHARS && cleaned.length > 1) {
     const dropped = cleaned.splice(0, 2)
-    total -= dropped.reduce((s, m) => s + (m.content as string).length, 0)
+    total -= dropped.reduce((s, m) => s + m.text.length, 0)
     while (cleaned.length > 0 && cleaned[0].role !== 'user') cleaned.shift()
   }
 
-  return cleaned
+  return cleaned.map((m) => ({ role: m.role, parts: [{ text: m.text }] }))
 }
 
 export async function POST(req: NextRequest) {
-  if (!client) {
-    return NextResponse.json(
-      { error: 'El asistente todavía no está disponible.' },
-      { status: 503 }
-    )
+  const apiKey = process.env.GEMINI_API_KEY
+  if (!apiKey) {
+    return NextResponse.json({ error: 'El asistente todavía no está disponible.' }, { status: 503 })
   }
 
   const current = await getCurrentRole()
@@ -115,62 +126,138 @@ export async function POST(req: NextRequest) {
 
   const context = await buildAssistantContext(admin, current.userId)
 
+  const upstream = await fetch(ENDPOINT, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      // La clave va en el header y no en la URL: así no queda en los logs
+      'x-goog-api-key': apiKey,
+    },
+    body: JSON.stringify({
+      // Primero el bloque fijo (base de conocimiento) y después el variable:
+      // el prefijo idéntico entre consultas es lo que aprovecha la caché
+      // implícita de Gemini.
+      systemInstruction: {
+        parts: [{ text: ASSISTANT_SYSTEM_PROMPT }, { text: context }],
+      },
+      contents: history,
+      generationConfig: {
+        // Respuestas cortas por diseño; el tope incluye el razonamiento
+        maxOutputTokens: 2048,
+        // Chat de preguntas frecuentes: razonamiento bajo es suficiente y más
+        // rápido. Gemini 3.8 Flash acepta LOW/MEDIUM/HIGH; MINIMAL da error.
+        // `temperature` no se envía: Gemini 3.6 en adelante la ignora.
+        thinkingConfig: { thinkingLevel: 'LOW' },
+      },
+    }),
+  }).catch((err) => {
+    console.error('[assistant] sin conexión con Gemini:', err?.message)
+    return null
+  })
+
+  if (!upstream || !upstream.ok || !upstream.body) {
+    if (upstream) {
+      const detail = await upstream.text().catch(() => '')
+      console.error(`[assistant] Gemini respondió ${upstream.status}:`, detail.slice(0, 500))
+    }
+    const status = upstream?.status === 429 ? 429 : 503
+    return NextResponse.json(
+      {
+        error:
+          status === 429
+            ? 'El asistente está muy solicitado en este momento. Probá de nuevo en un minuto.'
+            : 'No pude responder en este momento. Probá de nuevo en unos minutos o escribile a tu asesor.',
+      },
+      { status }
+    )
+  }
+
   const encoder = new TextEncoder()
+  const reader = upstream.body.getReader()
+
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
+      const decoder = new TextDecoder()
+      let buffer = ''
       let wroteText = false
-      try {
-        const response = client.beta.messages.stream({
-          model: MODEL,
-          // Respuestas cortas por diseño; el tope incluye el razonamiento
-          max_tokens: 4000,
-          // Chat de preguntas frecuentes: esfuerzo bajo es suficiente y más rápido
-          output_config: { effort: 'low' },
-          // Si el modelo declina por un falso positivo de seguridad, el pedido
-          // se reintenta solo en el modelo de respaldo que corresponda
-          betas: ['server-side-fallback-2026-07-01'],
-          fallbacks: 'default',
-          system: [
-            // Bloque fijo: se cachea y se cobra a una fracción en cada consulta
-            { type: 'text', text: ASSISTANT_SYSTEM_PROMPT, cache_control: { type: 'ephemeral' } },
-            // Bloque variable: después del punto de caché
-            { type: 'text', text: context },
-          ],
-          messages: history,
-        })
+      let finishReason: string | null = null
+      let blockReason: string | null = null
+      let usage: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number } | null = null
 
-        for await (const event of response) {
-          if (event.type === 'content_block_delta' && event.delta.type === 'text_delta') {
-            wroteText = true
-            controller.enqueue(encoder.encode(event.delta.text))
-          }
+      /** Procesa un evento SSE `data: {...}` de Gemini. */
+      const handleEvent = (raw: string) => {
+        const json = raw.replace(/^data:\s*/, '').trim()
+        if (!json || json === '[DONE]') return
+        let chunk: any
+        try {
+          chunk = JSON.parse(json)
+        } catch {
+          return
         }
 
-        const final = await response.finalMessage()
-        if (final.stop_reason === 'refusal' && !wroteText) {
-          controller.enqueue(encoder.encode(REFUSAL_TEXT))
-        } else if (final.stop_reason === 'max_tokens') {
+        if (chunk?.promptFeedback?.blockReason) blockReason = chunk.promptFeedback.blockReason
+        if (chunk?.usageMetadata) usage = chunk.usageMetadata
+
+        const candidate = chunk?.candidates?.[0]
+        if (candidate?.finishReason) finishReason = candidate.finishReason
+
+        for (const part of candidate?.content?.parts ?? []) {
+          // Las partes de razonamiento nunca se muestran al inversor
+          if (part?.thought) continue
+          if (typeof part?.text === 'string' && part.text) {
+            wroteText = true
+            controller.enqueue(encoder.encode(part.text))
+          }
+        }
+      }
+
+      try {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+
+          // Los eventos SSE se separan con una línea en blanco
+          let sep: number
+          while ((sep = buffer.search(/\r?\n\r?\n/)) !== -1) {
+            const event = buffer.slice(0, sep)
+            buffer = buffer.slice(sep).replace(/^\r?\n\r?\n/, '')
+            for (const line of event.split(/\r?\n/)) {
+              if (line.startsWith('data:')) handleEvent(line)
+            }
+          }
+        }
+        if (buffer.trim().startsWith('data:')) handleEvent(buffer.trim())
+
+        const blocked =
+          Boolean(blockReason) || (finishReason !== null && BLOCKED_FINISH_REASONS.has(finishReason))
+
+        if (!wroteText) {
+          controller.enqueue(
+            encoder.encode(
+              blocked
+                ? REFUSAL_TEXT
+                : 'No pude responder en este momento. Probá de nuevo en unos minutos o escribile a tu asesor.'
+            )
+          )
+        } else if (finishReason === 'MAX_TOKENS') {
           controller.enqueue(encoder.encode('…'))
         }
 
-        await admin.rpc('record_assistant_tokens', {
-          p_user_id: current.userId,
-          p_input:
-            (final.usage.input_tokens ?? 0) +
-            (final.usage.cache_creation_input_tokens ?? 0) +
-            (final.usage.cache_read_input_tokens ?? 0),
-          p_output: final.usage.output_tokens ?? 0,
-        })
-      } catch (err) {
-        if (err instanceof Anthropic.RateLimitError) {
-          console.error('[assistant] límite de la API:', err.message)
-        } else if (err instanceof Anthropic.AuthenticationError) {
-          console.error('[assistant] ANTHROPIC_API_KEY inválida')
-        } else if (err instanceof Anthropic.APIError) {
-          console.error(`[assistant] error ${err.status}:`, err.message)
-        } else {
-          console.error('[assistant] error inesperado:', err)
+        const u = usage as {
+          promptTokenCount?: number
+          candidatesTokenCount?: number
+          thoughtsTokenCount?: number
+        } | null
+        if (u) {
+          await admin.rpc('record_assistant_tokens', {
+            p_user_id: current.userId,
+            p_input: u.promptTokenCount ?? 0,
+            p_output: (u.candidatesTokenCount ?? 0) + (u.thoughtsTokenCount ?? 0),
+          })
         }
+      } catch (err: any) {
+        console.error('[assistant] corte en el streaming:', err?.message)
         controller.enqueue(
           encoder.encode(
             wroteText
@@ -181,6 +268,10 @@ export async function POST(req: NextRequest) {
       } finally {
         controller.close()
       }
+    },
+    cancel() {
+      // El inversor cerró el chat: se corta también el pedido a Gemini
+      reader.cancel().catch(() => {})
     },
   })
 

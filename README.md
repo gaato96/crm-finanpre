@@ -75,13 +75,16 @@ cuanto más largo el plazo, mayor la tasa mensual. Cada mes de plazo son 30 día
 ## Asistente IA del portal
 
 Chat para inversores que responde **sólo** sobre el funcionamiento de RENDIMAX y se niega
-a cualquier otro tema. Usa Claude (`claude-opus-5-5`, esfuerzo bajo) con la API de Anthropic.
+a cualquier otro tema. Usa Google Gemini (`gemini-3.8-flash`, razonamiento bajo) por la API
+REST `streamGenerateContent`, con la misma `GEMINI_API_KEY` del scoring crediticio. El modelo
+se cambia con `GEMINI_ASSISTANT_MODEL` sin tocar código.
 
 - El conocimiento y las reglas viven en [`src/lib/assistant/knowledge.ts`](src/lib/assistant/knowledge.ts).
   **Si cambia una regla del sistema, hay que actualizarla ahí**: el asistente sólo sabe lo que dice ese archivo.
 - Los datos de la cuenta los arma el servidor en cada consulta (sin CUIT, domicilio ni teléfono).
 - Cupo diario por inversor (`ASSISTANT_DAILY_LIMIT`, 30 por defecto), con consumo de tokens en `assistant_usage`.
-- Prueba de alcance (unos centavos por corrida): `node scripts/test-assistant-scope.ts`
+- Prueba de alcance (menos de un centavo de dólar por corrida):
+  `GEMINI_API_KEY=... node scripts/test-assistant-scope.ts`
 
 ## Tasación con InfoAuto
 
