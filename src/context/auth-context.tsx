@@ -1,6 +1,6 @@
 'use client'
 
-import { createContext, useContext, useEffect, useState, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import type { Profile } from '@/lib/types'
 import type { User } from '@supabase/supabase-js'
@@ -24,35 +24,56 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [profile, setProfile] = useState<Profile | null>(null)
   const [loading, setLoading] = useState(true)
 
+  // Perfil ya cargado, para no perderlo ante un fallo pasajero de red
+  const profileRef = useRef<Profile | null>(null)
+  // Usuario cuyo perfil está cargado: evita recargarlo en cada renovación de token
+  const loadedUserIdRef = useRef<string | null>(null)
+
   useEffect(() => {
     // Create client inside effect to avoid SSR issues
     const supabase = createClient()
+    let cancelled = false
 
-    const fetchProfile = async (userId: string) => {
+    const applyProfile = (next: Profile | null) => {
+      profileRef.current = next
+      if (!cancelled) setProfile(next)
+    }
+
+    const fetchProfile = async (userId: string, attempt = 1): Promise<void> => {
       const fetchPromise = async () => {
         const { data, error } = await supabase
           .from('profiles')
           .select('*')
           .eq('id', userId)
           .single()
-        if (error) {
-          console.warn('Profile fetch warning (could be RLS issue):', error.message)
-          throw error
-        }
-        return data
+        if (error) throw error
+        return data as Profile
       }
 
       try {
         const data = await Promise.race([
           fetchPromise(),
-          new Promise<any>((_, reject) =>
-            setTimeout(() => reject(new Error('Profile fetch timeout')), 5000)
-          )
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('Profile fetch timeout')), 8000)
+          ),
         ])
-        setProfile(data)
+        loadedUserIdRef.current = userId
+        applyProfile(data)
       } catch (err) {
-        console.error('Error or timeout fetching profile:', err)
-        setProfile(null)
+        console.warn(`Profile fetch failed (attempt ${attempt}):`, err)
+
+        if (attempt < 3) {
+          // Reintento con espera creciente: un corte de red de un segundo no
+          // tiene por qué dejar al usuario sin permisos
+          await new Promise((r) => setTimeout(r, attempt * 1500))
+          return fetchProfile(userId, attempt + 1)
+        }
+
+        // Si ya teníamos el perfil de este mismo usuario, se conserva.
+        // Antes se ponía en null ante cualquier fallo, y el panel caía al menú
+        // restringido: un administrador "pasaba" a vendedor sin que su rol
+        // hubiera cambiado en la base.
+        if (profileRef.current?.id !== userId) applyProfile(null)
       }
     }
 
@@ -70,7 +91,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       } catch (err) {
         console.error('Auth init error:', err)
         setUser(null)
-        setProfile(null)
+        applyProfile(null)
       } finally {
         setLoading(false)
       }
@@ -79,17 +100,38 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     initAuth()
 
     // Step 2: Subscribe to future auth changes (login, logout, token refresh)
+    //
+    // El callback NO puede hacer await de consultas a Supabase: supabase-js lo
+    // ejecuta con el candado de la sesión tomado, y cualquier consulta adentro
+    // espera ese mismo candado. Quedaba trabado hasta el timeout en cada
+    // renovación del token (aprox. cada hora) y el perfil se perdía. Por eso
+    // el callback es síncrono y la carga se difiere con setTimeout.
     const { data: { subscription } } = supabase.auth.onAuthStateChange(
-      async (_event: any, session: any) => {
+      (event: string, session: any) => {
         const currentUser = session?.user ?? null
         setUser(currentUser)
-        if (currentUser) {
-          await fetchProfile(currentUser.id)
-        } else {
-          setProfile(null)
+
+        if (!currentUser) {
+          loadedUserIdRef.current = null
+          applyProfile(null)
+          setLoading(false)
+          return
         }
-        // Always resolve loading in case initAuth didn't finish first
-        setLoading(false)
+
+        // La renovación del token no cambia el rol: no hace falta recargar.
+        // Sí se recarga al entrar, al cambiar de usuario o al editar la cuenta.
+        const needsReload =
+          loadedUserIdRef.current !== currentUser.id || event === 'USER_UPDATED'
+
+        if (needsReload) {
+          setTimeout(() => {
+            fetchProfile(currentUser.id).finally(() => {
+              if (!cancelled) setLoading(false)
+            })
+          }, 0)
+        } else {
+          setLoading(false)
+        }
       }
     )
 
@@ -101,6 +143,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
 
     return () => {
+      cancelled = true
       subscription.unsubscribe()
     }
   }, [])

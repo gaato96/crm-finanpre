@@ -68,10 +68,34 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
   // If no user after loading, render nothing (redirect is in progress)
   if (!user) return null
 
-  // Ante la duda, el menú más restringido.
-  // El default era 'admin': si el perfil tardaba en cargar o fallaba, un
-  // vendedor veía por un instante todos los accesos de administrador.
-  const userRole = profile?.role ?? 'vendedor'
+  // Sin perfil no se adivina el rol en ninguna dirección: mostrar el menú de
+  // admin a un vendedor sería un agujero, y mostrarle el de vendedor a un
+  // admin lo dejaba trabado sin acceso a la mitad del panel.
+  if (!profile) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-6">
+        <div className="max-w-sm text-center space-y-4">
+          <div className="h-10 w-10 rounded-full border-4 border-primary border-t-transparent animate-spin mx-auto" />
+          <div className="space-y-1.5">
+            <p className="text-sm font-medium">No pudimos verificar tus permisos</p>
+            <p className="text-xs text-muted-foreground">
+              Suele ser un corte momentáneo de conexión. Reintentá en unos segundos.
+            </p>
+          </div>
+          <div className="flex gap-2 justify-center">
+            <Button size="sm" onClick={() => window.location.reload()}>
+              Reintentar
+            </Button>
+            <Button size="sm" variant="ghost" onClick={signOut}>
+              Cerrar sesión
+            </Button>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  const userRole = profile.role
   const filteredNavItems = navItems.filter(item => item.roles.includes(userRole))
 
   const isActive = (href: string, exact?: boolean) => {

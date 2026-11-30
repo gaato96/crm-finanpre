@@ -61,23 +61,29 @@ export async function updateSession(request: NextRequest) {
     if (!user) return null
     if (cachedRole !== undefined) return cachedRole
 
-    try {
-      const profilePromise = supabase
-        .from('profiles')
-        .select('role')
-        .eq('id', user.id)
-        .single()
-      const timeoutPromise = new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('Timeout fetching profile role')), 5000)
-      )
-      const { data: profile } = await Promise.race([profilePromise, timeoutPromise]) as any
-      cachedRole = profile?.role ?? null
-    } catch (err) {
-      console.error('Middleware: Error fetching role:', err)
-      // Ante un fallo de red se trata como inversor: nunca se concede admin por defecto
-      cachedRole = null
+    // Dos intentos: un corte de red puntual mandaba a un administrador al
+    // portal del inversor en medio de su trabajo.
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const profilePromise = supabase
+          .from('profiles')
+          .select('role')
+          .eq('id', user.id)
+          .single()
+        const timeoutPromise = new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Timeout fetching profile role')), 4000)
+        )
+        const { data: profile } = await Promise.race([profilePromise, timeoutPromise]) as any
+        cachedRole = profile?.role ?? null
+        return cachedRole ?? null
+      } catch (err) {
+        console.error(`Proxy: error leyendo el rol (intento ${attempt}):`, err)
+      }
     }
-    return cachedRole ?? null
+
+    // Ante un fallo persistente se trata como inversor: nunca se concede admin por defecto
+    cachedRole = null
+    return null
   }
 
   // Rutas públicas.
