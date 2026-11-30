@@ -36,8 +36,11 @@ function sha256(buffer: Buffer): string {
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
-/** Tope de tamaño del PDF firmado (coincide con el límite de la server action). */
-const MAX_PDF_BYTES = 6 * 1024 * 1024
+/**
+ * Tope de tamaño del PDF firmado. Con la compresión JPEG por página un
+ * contrato típico queda por debajo de 1 MB; esto sólo frena un archivo absurdo.
+ */
+const MAX_PDF_BYTES = 20 * 1024 * 1024
 
 export interface SigningPayload {
   contract: Record<string, any>
@@ -87,43 +90,73 @@ export async function getContractForSigning(
 }
 
 /**
- * Registra la firma: sube el PDF, lo hashea y deja el evento de auditoría.
+ * Primer paso de la firma: autoriza al navegador a subir el PDF directo a
+ * Storage, sin pasar por el servidor de Vercel.
+ *
+ * Antes el PDF viajaba en base64 dentro de la server action. Vercel corta
+ * cualquier request de más de 4,5 MB y los contratos firmados pesaban entre
+ * 6 y 15 MB, así que el pedido ni llegaba al código: el cliente veía un
+ * "error de conexión" y no había forma de firmar.
+ */
+export async function prepareSignatureUpload(
+  token: string
+): Promise<{ path?: string; uploadToken?: string; error?: string; alreadySigned?: true }> {
+  try {
+    if (!UUID_RE.test(token)) return { error: 'El enlace de firma no es válido.' }
+
+    const admin = getServiceClient()
+    const { data: contract, error } = await admin
+      .from('contracts')
+      .select('id, status')
+      .eq('sign_token', token)
+      .maybeSingle()
+
+    if (error || !contract) return { error: 'El enlace de firma no es válido o ya expiró.' }
+    if (contract.status !== 'borrador' && contract.status !== 'enviado') {
+      return { error: 'Este contrato ya fue firmado.', alreadySigned: true }
+    }
+
+    const path = `${contract.id}_signed.pdf`
+
+    // URL de subida de un solo archivo, con vencimiento corto. Sólo sirve
+    // para este nombre exacto: no habilita a subir nada más al bucket.
+    const { data: upload, error: uploadError } = await admin.storage
+      .from('contracts')
+      .createSignedUploadUrl(path, { upsert: true })
+
+    if (uploadError || !upload) {
+      console.error('createSignedUploadUrl error:', uploadError?.message)
+      return { error: 'No se pudo preparar la subida del documento. Reintentá en unos momentos.' }
+    }
+
+    return { path: upload.path, uploadToken: upload.token }
+  } catch (err: any) {
+    console.error('prepareSignatureUpload exception:', err?.message)
+    return { error: 'Ocurrió un error al preparar la firma.' }
+  }
+}
+
+/**
+ * Segundo paso: con el PDF ya en Storage, el servidor lo descarga, verifica
+ * que sea un PDF, calcula el hash sobre sus bytes y registra la firma.
  * Devuelve una URL firmada de corta duración para que el cliente lo descargue.
  */
-export async function submitSignedContract(input: {
+export async function finalizeSignedContract(input: {
   token: string
-  /** PDF en base64, sin el prefijo `data:`. */
-  pdfBase64: string
-  /** PNG de la firma autógrafa en base64, para hashear por separado. */
+  /** PNG de la firma autógrafa en base64, para hashear por separado (pesa pocos KB). */
   signatureBase64: string
   userAgent: string
 }): Promise<{ success?: true; pdfUrl?: string; hash?: string; ip?: string; error?: string; alreadySigned?: true }> {
   try {
-    const { token, pdfBase64, signatureBase64, userAgent } = input
+    const { token, signatureBase64, userAgent } = input
 
     if (!UUID_RE.test(token)) {
       return { error: 'El enlace de firma no es válido.' }
-    }
-    if (!pdfBase64) {
-      return { error: 'No se recibió el documento firmado.' }
-    }
-
-    const pdfBuffer = Buffer.from(pdfBase64, 'base64')
-    if (pdfBuffer.length === 0) {
-      return { error: 'El documento firmado llegó vacío. Reintentá la firma.' }
-    }
-    if (pdfBuffer.length > MAX_PDF_BYTES) {
-      return { error: 'El documento generado es demasiado grande. Avisá a tu asesor.' }
-    }
-    // Firma mínima de un PDF: evita que se suba cualquier otra cosa
-    if (pdfBuffer.subarray(0, 4).toString('latin1') !== '%PDF') {
-      return { error: 'El archivo generado no es un PDF válido. Reintentá la firma.' }
     }
 
     const admin = getServiceClient()
     const ip = await getClientIp()
 
-    // El contrato tiene que existir y estar pendiente ANTES de subir nada
     const { data: contract, error: contractError } = await admin
       .from('contracts')
       .select('id, status')
@@ -137,20 +170,33 @@ export async function submitSignedContract(input: {
       return { error: 'Este contrato ya fue firmado.', alreadySigned: true }
     }
 
+    const path = `${contract.id}_signed.pdf`
+
+    // Se descarga lo que efectivamente quedó guardado: el hash tiene que
+    // corresponder al archivo almacenado, no a lo que el navegador dice.
+    const { data: blob, error: downloadError } = await admin.storage.from('contracts').download(path)
+    if (downloadError || !blob) {
+      return { error: 'No se encontró el documento firmado. Reintentá la firma.' }
+    }
+
+    const pdfBuffer = Buffer.from(await blob.arrayBuffer())
+    if (pdfBuffer.length === 0) {
+      return { error: 'El documento firmado llegó vacío. Reintentá la firma.' }
+    }
+    if (pdfBuffer.length > MAX_PDF_BYTES) {
+      await admin.storage.from('contracts').remove([path])
+      return { error: 'El documento generado es demasiado grande. Avisá a tu asesor.' }
+    }
+    // Firma mínima de un PDF: se descarta cualquier otra cosa subida a esa ruta
+    if (pdfBuffer.subarray(0, 4).toString('latin1') !== '%PDF') {
+      await admin.storage.from('contracts').remove([path])
+      return { error: 'El archivo generado no es un PDF válido. Reintentá la firma.' }
+    }
+
     const pdfHash = sha256(pdfBuffer)
     const signatureHash = signatureBase64
       ? sha256(Buffer.from(signatureBase64, 'base64'))
       : ''
-    const path = `${contract.id}_signed.pdf`
-
-    const { error: uploadError } = await admin.storage
-      .from('contracts')
-      .upload(path, pdfBuffer, { contentType: 'application/pdf', upsert: true })
-
-    if (uploadError) {
-      console.error('Storage upload error:', uploadError.message)
-      return { error: 'No se pudo guardar el documento firmado. Reintentá en unos momentos.' }
-    }
 
     const { data: signResult, error: signError } = await admin.rpc('sign_contract_v2', {
       p_token: token,

@@ -2,7 +2,13 @@
 
 import { useEffect, useState, useRef } from 'react'
 import { useParams } from 'next/navigation'
-import { getContractForSigning, submitSignedContract, getSignedPdfUrlByToken } from '../actions'
+import { createClient } from '@/lib/supabase/client'
+import {
+  getContractForSigning,
+  prepareSignatureUpload,
+  finalizeSignedContract,
+  getSignedPdfUrlByToken,
+} from '../actions'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button, buttonVariants } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -29,6 +35,7 @@ import {
   formatDateLong,
   amountInWords,
 } from '@/lib/helpers'
+import { termConditionText, termLabel } from '@/lib/terms'
 import type { Contract, Profile, ContractTemplate } from '@/lib/types'
 import jsPDF from 'jspdf'
 import html2canvas from 'html2canvas-pro'
@@ -54,8 +61,9 @@ const DEFAULT_HTML_TEMPLATE = `
     <p>Sobre dicho capital se aplicará una tasa de interés mensual del <strong>{{tasa_mensual}}%</strong>, que se capitalizará de forma mensual (interés compuesto) de acuerdo a lo pactado.</p>
     
     <h2 class="text-base font-bold text-slate-200 mt-6 border-b border-slate-800/50 pb-2">3. PLAZO Y LIQUIDACIÓN</h2>
-    <p>El plazo establecido de la inversión inicia el <strong>{{fecha_inicio}}</strong>. Las ganancias de interés se acumularán al capital inicial de forma compuesta cada 30 días.</p>
-    <p>El INVERSOR podrá solicitar el retiro de su capital e intereses en cualquier momento desde su panel de usuario. RENDIMAX transferirá los fondos en un plazo no mayor a 48 horas hábiles.</p>
+    <p>La inversión inicia el <strong>{{fecha_inicio}}</strong>, por un plazo de <strong>{{plazo_texto}}</strong>, con vencimiento el <strong>{{fecha_vencimiento}}</strong>. Las ganancias de interés se acumulan al capital de forma compuesta cada 30 días.</p>
+    <p>{{condicion_plazo}}</p>
+    <p>RENDIMAX transferirá los fondos de un retiro en un plazo no mayor a 48 horas hábiles desde que corresponda su pago.</p>
     
     <h2 class="text-base font-bold text-slate-200 mt-6 border-b border-slate-800/50 pb-2">4. MARCO LEGAL DE FIRMA ELECTRÓNICA</h2>
     <p>Las partes acuerdan y aceptan que la firma digital/electrónica provista en este acto goza de plena validez jurídica y probatoria bajo el marco regulatorio de la Ley 25.506 de Firma Digital en la República Argentina. Ambas partes renuncian a impugnar el documento por el solo hecho de haberse formalizado por medios electrónicos.</p>
@@ -71,17 +79,6 @@ const DEFAULT_HTML_TEMPLATE = `
   </div>
 </div>
 `
-
-/** Convierte el PDF a base64 para mandarlo a la server action. */
-function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer)
-  let binary = ''
-  const CHUNK = 0x8000 // por tramos: un spread de todo el array desborda la pila
-  for (let i = 0; i < bytes.length; i += CHUNK) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK))
-  }
-  return btoa(binary)
-}
 
 export default function PublicSigningPage() {
   const params = useParams()
@@ -207,7 +204,7 @@ export default function PublicSigningPage() {
 
       // Generate PDF using html2canvas-pro & jsPDF
       const canvas = await html2canvas(printContainer, {
-        scale: 2,
+        scale: 1.6,
         backgroundColor: '#ffffff',
         useCORS: true,
         logging: false,
@@ -217,24 +214,40 @@ export default function PublicSigningPage() {
         throw new Error('El canvas de impresión tiene dimensiones inválidas o vacías.')
       }
 
-      const imgData = canvas.toDataURL('image/png')
-      const pdf = new jsPDF('p', 'mm', 'a4')
-      const imgWidth = 210
-      const pageHeight = 295
-      const imgHeight = (canvas.height * imgWidth) / canvas.width
-      let heightLeft = imgHeight
-      let position = 0
+      // Una porción del documento por página, en JPEG.
+      //
+      // Antes se incrustaba la imagen COMPLETA del contrato (PNG a doble
+      // resolución) en cada página, corriéndola hacia arriba: un contrato de
+      // 6 páginas llevaba 6 copias enteras y el PDF pesaba de 6 a 15 MB. Eso
+      // superaba el límite de Vercel y la firma fallaba con error de conexión.
+      const pdf = new jsPDF({ orientation: 'p', unit: 'mm', format: 'a4', compress: true })
+      const pageWidthMm = 210
+      const pageHeightMm = 297
+      const pxPerMm = canvas.width / pageWidthMm
+      const pageHeightPx = Math.floor(pageHeightMm * pxPerMm)
+      const totalPages = Math.min(30, Math.ceil(canvas.height / pageHeightPx))
 
-      pdf.addImage(imgData, 'PNG', 0, position, imgWidth, imgHeight)
-      heightLeft -= pageHeight
+      const pageCanvas = document.createElement('canvas')
+      pageCanvas.width = canvas.width
+      const pageCtx = pageCanvas.getContext('2d')
+      if (!pageCtx) throw new Error('No se pudo preparar la hoja del PDF')
 
-      let pageCount = 1
-      while (heightLeft > 0 && pageCount < 30) {
-        position = heightLeft - imgHeight
-        pdf.addPage()
-        pdf.addImage(imgData, 'PNG', 0, position, imgWidth, imgHeight)
-        heightLeft -= pageHeight
-        pageCount++
+      for (let page = 0; page < totalPages; page++) {
+        const sliceTop = page * pageHeightPx
+        const sliceHeight = Math.min(pageHeightPx, canvas.height - sliceTop)
+
+        pageCanvas.height = sliceHeight
+        pageCtx.fillStyle = '#ffffff'
+        pageCtx.fillRect(0, 0, pageCanvas.width, sliceHeight)
+        pageCtx.drawImage(
+          canvas,
+          0, sliceTop, canvas.width, sliceHeight,
+          0, 0, canvas.width, sliceHeight
+        )
+
+        const sliceData = pageCanvas.toDataURL('image/jpeg', 0.82)
+        if (page > 0) pdf.addPage()
+        pdf.addImage(sliceData, 'JPEG', 0, 0, pageWidthMm, sliceHeight / pxPerMm, undefined, 'FAST')
       }
 
       const today = new Date()
@@ -263,13 +276,36 @@ export default function PublicSigningPage() {
       )
       pdf.text('auditoría de RENDIMAX al momento de su emisión (Ley 25.506).', 20, 140)
 
-      // El PDF viaja al servidor: ahí se hashea y se guarda en un bucket privado
-      const pdfArrayBuffer = pdf.output('arraybuffer')
-      const pdfBase64 = arrayBufferToBase64(pdfArrayBuffer)
+      // 1. El servidor autoriza la subida de este archivo puntual
+      const prepared = await prepareSignatureUpload(uuid)
+      if (prepared.error || !prepared.path || !prepared.uploadToken) {
+        if (prepared.alreadySigned) {
+          setSignSuccess(true)
+          return
+        }
+        setSignError(prepared.error ?? 'No se pudo preparar la firma.')
+        return
+      }
 
-      const result = await submitSignedContract({
+      // 2. El PDF va directo del navegador a Storage, sin pasar por Vercel
+      const pdfBlob = pdf.output('blob')
+      const supabase = createClient()
+      const { error: uploadError } = await supabase.storage
+        .from('contracts')
+        .uploadToSignedUrl(prepared.path, prepared.uploadToken, pdfBlob, {
+          contentType: 'application/pdf',
+          upsert: true,
+        })
+
+      if (uploadError) {
+        console.error('Upload error:', uploadError.message)
+        setSignError('No se pudo subir el documento firmado. Verificá tu conexión y reintentá.')
+        return
+      }
+
+      // 3. El servidor lo descarga, lo hashea y registra la firma
+      const result = await finalizeSignedContract({
         token: uuid,
-        pdfBase64,
         signatureBase64: signatureImgData.split(',')[1] ?? '',
         userAgent: navigator.userAgent,
       })
@@ -406,6 +442,9 @@ export default function PublicSigningPage() {
     tasa_mensual: contract.monthly_rate.toString(),
     fecha_inicio: formatDateLong(contract.start_date),
     fecha_vencimiento: formatDateLong(contract.end_date),
+    plazo_meses: String(contract.term_months ?? 1),
+    plazo_texto: termLabel(contract.term_months ?? 1),
+    condicion_plazo: termConditionText(contract.term_months ?? 1, formatDateLong(contract.end_date)),
     fecha_firma: formatDateLong(today.toISOString()),
     hora_firma: today.toLocaleTimeString('es-AR'),
     ip_firma: ip,

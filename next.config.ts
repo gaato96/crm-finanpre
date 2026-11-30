@@ -12,9 +12,10 @@ const nextConfig: NextConfig = {
   },
   experimental: {
     serverActions: {
-      // El PDF firmado viaja al servidor para hashearlo y guardarlo en un
-      // bucket privado. El límite por defecto (1 MB) cortaba contratos largos.
-      bodySizeLimit: '8mb',
+      // El PDF firmado ya NO pasa por acá: se sube directo a Storage (Vercel
+      // corta todo request de más de 4,5 MB, sin importar este valor). Sólo
+      // viaja la imagen de la firma, de pocos KB.
+      bodySizeLimit: '2mb',
     },
   },
   async headers() {
