@@ -12,6 +12,7 @@ import { formatCurrency, formatDate, daysRemaining, contractProgress, calculateA
 import { FormattedAmount } from '@/components/ui/formatted-amount'
 import { TrendingUp, Shield, Calendar, ArrowDownToLine, CheckCircle2, Lock, Loader2 } from 'lucide-react'
 import { requestWithdrawal } from '../actions'
+import { isLockedTerm, termLabel } from '@/lib/terms'
 
 /** Días antes del vencimiento en los que el retiro queda bloqueado (igual que en el servidor). */
 const WITHDRAWAL_LOCK_DAYS = 12
@@ -41,7 +42,13 @@ export default function PortalInversionesPage() {
   useEffect(() => { fetchContracts() }, [user]) // eslint-disable-line
 
   const handleWithdraw = async (contractId: string) => {
-    if (!confirm('¿Confirmás la solicitud de retiro de esta inversión? Un administrador la revisará y transferirá los fondos.')) return
+    const target = contracts.find((c) => c.id === contractId)
+    const locked = isLockedTerm(target?.term_months)
+    const message = locked && target
+      ? `Tu inversión está a ${termLabel(target.term_months)} y vence el ${formatDate(target.end_date)}.\n\n` +
+        'Si confirmás, no se va a renovar: el capital más los intereses se te pagan al vencimiento.'
+      : '¿Confirmás la solicitud de retiro de esta inversión? Un administrador la revisará y transferirá los fondos.'
+    if (!confirm(message)) return
     setSubmitting(contractId)
 
     const result = await requestWithdrawal(contractId)
@@ -111,9 +118,10 @@ export default function PortalInversionesPage() {
                   <div><p className="text-[10px] text-muted-foreground">Garantía</p><p className="text-xs font-medium">{guarantee}</p></div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-3 gap-3">
                   <div className="p-2.5 rounded-lg bg-accent/20"><p className="text-[10px] text-muted-foreground flex items-center gap-1"><Calendar className="w-3 h-3" />Inicio</p><p className="text-xs font-medium">{formatDate(contract.start_date)}</p></div>
-                  <div className="p-2.5 rounded-lg bg-accent/20"><p className="text-[10px] text-muted-foreground flex items-center gap-1"><Calendar className="w-3 h-3" />Liquidación</p><p className="text-xs font-medium">{formatDate(contract.end_date)}</p></div>
+                  <div className="p-2.5 rounded-lg bg-accent/20"><p className="text-[10px] text-muted-foreground flex items-center gap-1"><Lock className="w-3 h-3" />Plazo</p><p className="text-xs font-medium">{termLabel(contract.term_months ?? 1)}</p></div>
+                  <div className="p-2.5 rounded-lg bg-accent/20"><p className="text-[10px] text-muted-foreground flex items-center gap-1"><Calendar className="w-3 h-3" />{isLockedTerm(contract.term_months) ? 'Vencimiento' : 'Liquidación'}</p><p className="text-xs font-medium">{formatDate(contract.end_date)}</p></div>
                 </div>
 
                 {isActive && (
@@ -146,7 +154,7 @@ export default function PortalInversionesPage() {
                     {submitting === contract.id
                       ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
                       : <ArrowDownToLine className="w-3.5 h-3.5" />}
-                    Solicitar Retiro
+                    {isLockedTerm(contract.term_months) ? 'No renovar al vencimiento' : 'Solicitar Retiro'}
                   </Button>
                 )}
 
@@ -167,7 +175,10 @@ export default function PortalInversionesPage() {
 
                 {actionDone === contract.id + '-withdraw' && (
                   <div className="p-3 rounded-lg bg-blue-500/10 border border-blue-500/20 flex items-center gap-2 text-blue-400 text-xs animate-fade-in">
-                    <CheckCircle2 className="w-4 h-4" />Retiro solicitado. Tu asesor preparará los fondos.
+                    <CheckCircle2 className="w-4 h-4" />
+                    {isLockedTerm(contract.term_months)
+                      ? `Listo: no se renueva. Cobrás el ${formatDate(contract.end_date)}.`
+                      : 'Retiro solicitado. Tu asesor preparará los fondos.'}
                   </div>
                 )}
               </CardContent>

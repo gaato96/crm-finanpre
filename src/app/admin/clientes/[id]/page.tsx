@@ -26,6 +26,7 @@ import { PasswordField } from '@/components/PasswordField'
 import { ContractPdfButton } from '@/components/ContractPdfButton'
 import { Textarea } from '@/components/ui/textarea'
 import { calculateVehicleValuation, calculateRealEstateValuation, type ValuationConfig } from '@/lib/valuation'
+import { VehicleModelSearch, type SelectedMarketPrice } from '@/components/VehicleModelSearch'
 
 export default function ClientDetailPage() {
   const params = useParams()
@@ -79,6 +80,8 @@ export default function ClientDetailPage() {
 
   // Vehicle subform
   const [vehBrandModel, setVehBrandModel] = useState('')
+  /** Precio de revista InfoAuto del modelo y año elegidos (null = estimado) */
+  const [vehMarket, setVehMarket] = useState<SelectedMarketPrice | null>(null)
   const [vehYear, setVehYear] = useState<number>(new Date().getFullYear())
   const [vehMileage, setVehMileage] = useState<number>(0)
   const [vehCrashes, setVehCrashes] = useState<'none' | 'minor' | 'major'>('none')
@@ -113,7 +116,7 @@ export default function ClientDetailPage() {
         crashes: vehCrashes,
         engineCondition: vehEngine,
         batteryCondition: vehBattery,
-      }, valConfig)
+      }, valConfig, vehMarket)
 
       setValMarketValue(result.estimatedValue.toString())
       setValCurrency('USD')
@@ -145,7 +148,7 @@ export default function ClientDetailPage() {
       setValDescription(detailsText)
     }
   }, [
-    valType, vehBrandModel, vehYear, vehMileage, vehCrashes, vehEngine, vehBattery,
+    valType, vehBrandModel, vehYear, vehMileage, vehCrashes, vehEngine, vehBattery, vehMarket,
     propType, propZone, propArea, propRooms, propBedrooms, propBathrooms, propPatio, propGarage,
     propConstructionYears, propHasPlans, propTaxesUpToDate, propMortgageEligible,
     valConfig
@@ -239,6 +242,10 @@ export default function ClientDetailPage() {
 
     const details = valType === 'vehiculo' ? {
       brandModel: vehBrandModel,
+      // De dónde salió el valor: precio de revista o estimación por segmento
+      infoauto: vehMarket
+        ? { label: vehMarket.label, year: vehMarket.year, price_ars: vehMarket.priceArs, price_usd: vehMarket.priceUsd }
+        : null,
       year: vehYear,
       mileage: vehMileage,
       crashes: vehCrashes,
@@ -276,6 +283,7 @@ export default function ClientDetailPage() {
 
     setShowValuationDialog(false)
     setVehBrandModel('')
+    setVehMarket(null)
     setVehMileage(0)
     setPropArea(0)
     setPropRooms(1)
@@ -1127,16 +1135,14 @@ export default function ClientDetailPage() {
             {valType === 'vehiculo' ? (
               // VEHICLE FORM
               <div className="space-y-3">
-                <div className="space-y-1.5">
-                  <Label>Marca y Modelo</Label>
-                  <Input
-                    required
-                    placeholder="Toyota Hilux 2.8 SRX"
-                    value={vehBrandModel}
-                    onChange={(e) => setVehBrandModel(e.target.value)}
-                    className="bg-input/50"
-                  />
-                </div>
+                {/* Precio de revista InfoAuto como base de la tasación */}
+                <VehicleModelSearch
+                  brandModel={vehBrandModel}
+                  onBrandModelChange={setVehBrandModel}
+                  onYearChange={setVehYear}
+                  onMarketChange={setVehMarket}
+                  audience="admin"
+                />
                 <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1.5">
                     <Label>Año de Fabricación</Label>

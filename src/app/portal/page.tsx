@@ -22,9 +22,8 @@ import {
   formatDate,
   getContractStatusLabel,
   getContractStatusColor,
-  adjustToNextBusinessDay,
-  numberToWords,
-  fillContractTemplate
+  fillContractTemplate,
+  amountInWords,
 } from '@/lib/helpers'
 import {
   TrendingUp,
@@ -53,8 +52,21 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { calculateVehicleValuation, calculateRealEstateValuation, type ValuationConfig } from '@/lib/valuation'
+import { VehicleModelSearch, type SelectedMarketPrice } from '@/components/VehicleModelSearch'
 import { requestWithdrawal, createSelfServiceInvestment } from './actions'
 import { ContractPdfButton } from '@/components/ContractPdfButton'
+import {
+  DEFAULT_TERMS_CONFIG,
+  normalizeTermsConfig,
+  enabledTerms,
+  rateForTerm,
+  termEndDate,
+  termLabel,
+  capitalAtMaturity,
+  isLockedTerm,
+  termConditionText,
+  type InvestmentTermsConfig,
+} from '@/lib/terms'
 
 export default function PortalHomePage() {
   const { user, profile } = useAuth()
@@ -80,6 +92,8 @@ export default function PortalHomePage() {
 
   // Vehicle
   const [vehBrandModel, setVehBrandModel] = useState('')
+  /** Precio de revista InfoAuto del modelo y año elegidos (null = estimado) */
+  const [vehMarket, setVehMarket] = useState<SelectedMarketPrice | null>(null)
   const [vehYear, setVehYear] = useState<number>(new Date().getFullYear())
   const [vehMileage, setVehMileage] = useState<number>(0)
   const [vehCrashes, setVehCrashes] = useState<'none' | 'minor' | 'major'>('none')
@@ -111,6 +125,9 @@ export default function PortalHomePage() {
   const [activeTemplate, setActiveTemplate] = useState<any>(null)
   const [generatingContract, setGeneratingContract] = useState(false)
   const [monthlyYieldConfig, setMonthlyYieldConfig] = useState({ ars_monthly_rate: 8.5, usd_monthly_rate: 5.0 })
+  // Plazos configurados en el panel y plazo elegido por el inversor
+  const [termsConfig, setTermsConfig] = useState<InvestmentTermsConfig>(DEFAULT_TERMS_CONFIG)
+  const [newInvTerm, setNewInvTerm] = useState<number>(1)
   const [adminWhatsappPhone, setAdminWhatsappPhone] = useState('5493815000000')
 
   // Read initial params from URL if present to auto-navigate to "nueva" tab
@@ -137,7 +154,7 @@ export default function PortalHomePage() {
         crashes: vehCrashes,
         engineCondition: vehEngine,
         batteryCondition: vehBattery,
-      }, valConfig)
+      }, valConfig, vehMarket)
 
       setValMarketValue(result.estimatedValue.toString())
       setValResult({ score: result.saleabilityScore, label: result.saleabilityLabel, reasons: result.saleabilityReasons })
@@ -167,7 +184,7 @@ export default function PortalHomePage() {
       setValDescription(detailsText)
     }
   }, [
-    valType, vehBrandModel, vehYear, vehMileage, vehCrashes, vehEngine, vehBattery,
+    valType, vehBrandModel, vehYear, vehMileage, vehCrashes, vehEngine, vehBattery, vehMarket,
     propType, propZone, propArea, propRooms, propBedrooms, propBathrooms, propPatio, propGarage,
     propConstructionYears, propHasPlans, propTaxesUpToDate, propMortgageEligible,
     valConfig
@@ -209,12 +226,15 @@ export default function PortalHomePage() {
   }, [supabase])
 
   const fetchSettingsAndTemplates = useCallback(async () => {
-    const [valRes, yieldRes, whatsappRes, templateRes] = await Promise.all([
+    const [valRes, yieldRes, whatsappRes, templateRes, termsRes] = await Promise.all([
       supabase.from('system_settings').select('value').eq('key', 'valuation_config').maybeSingle(),
       supabase.from('system_settings').select('value').eq('key', 'monthly_yield_config').maybeSingle(),
       supabase.from('system_settings').select('value').eq('key', 'admin_whatsapp').maybeSingle(),
-      supabase.from('contract_templates').select('*').eq('type', 'inversion').eq('is_active', true).order('version', { ascending: false }).limit(1).maybeSingle()
+      supabase.from('contract_templates').select('*').eq('type', 'inversion').eq('is_active', true).order('version', { ascending: false }).limit(1).maybeSingle(),
+      supabase.from('system_settings').select('value').eq('key', 'investment_terms').maybeSingle(),
     ])
+
+    setTermsConfig(normalizeTermsConfig(termsRes.data?.value))
 
     if (valRes.data && valRes.data.value) {
       setValConfig(valRes.data.value as ValuationConfig)
@@ -316,7 +336,16 @@ export default function PortalHomePage() {
 
   // Request withdrawal handler — validado en el servidor (titularidad, estado y bloqueo)
   const handleRequestWithdrawal = async (contractId: string) => {
-    if (!confirm('¿Estás seguro de solicitar el retiro de esta inversión? Se suspenderá la generación de nuevos intereses una vez confirmado por el administrador.')) return
+    const target = contracts.find((c) => c.id === contractId)
+    const locked = isLockedTerm(target?.term_months)
+    // En un plazo inmovilizado el pedido significa "no renovar": el dinero se
+    // paga al vencimiento. Se aclara antes de confirmar para no generar la
+    // expectativa de un pago inmediato.
+    const message = locked && target
+      ? `Tu inversión está a ${termLabel(target.term_months)} y vence el ${formatDate(target.end_date)}.\n\n` +
+        'Si confirmás, no se va a renovar: el capital más los intereses se te pagan al vencimiento.'
+      : '¿Estás seguro de solicitar el retiro de esta inversión? Se suspenderá la generación de nuevos intereses una vez confirmado por el administrador.'
+    if (!confirm(message)) return
     setSubmitting(contractId)
 
     const result = await requestWithdrawal(contractId)
@@ -337,6 +366,7 @@ export default function PortalHomePage() {
       currency: newInvCurrency,
       capital: newInvCapital,
       startDate: newInvStartDate,
+      termMonths: newInvTerm,
     })
 
     if (result.error || !result.signToken) {
@@ -364,6 +394,10 @@ export default function PortalHomePage() {
 
     const details = valType === 'vehiculo' ? {
       brandModel: vehBrandModel,
+      // De dónde salió el valor: precio de revista o estimación por segmento
+      infoauto: vehMarket
+        ? { label: vehMarket.label, year: vehMarket.year, price_ars: vehMarket.priceArs, price_usd: vehMarket.priceUsd }
+        : null,
       year: vehYear,
       mileage: vehMileage,
       crashes: vehCrashes,
@@ -422,6 +456,7 @@ export default function PortalHomePage() {
       setShowSimulatorDialog(false)
       setSimulatorSuccess(false)
       setVehBrandModel('')
+      setVehMarket(null)
       setVehMileage(0)
       setPropArea(0)
       setPropRooms(1)
@@ -444,6 +479,9 @@ export default function PortalHomePage() {
       </div>
     )
   }
+
+  // Tasa del plazo elegido en el alta autogestionada (pasos 2 y 3)
+  const selectedTermRate = rateForTerm(monthlyYieldConfig, termsConfig, newInvCurrency, newInvTerm)
 
   // Inversiones en curso.
   // `en_consignacion` y `borrador` faltaban: un contrato firmado con un activo
@@ -776,6 +814,17 @@ export default function PortalHomePage() {
                       </div>
                     </div>
 
+                    {/* Plazo inmovilizado: hasta cuándo y qué pasa al vencer */}
+                    {isLockedTerm(contract.term_months) && (
+                      <div className="flex items-center gap-2 text-[11px] text-slate-400">
+                        <Lock className="w-3 h-3 text-blue-400 shrink-0" />
+                        <span>
+                          Plazo de {termLabel(contract.term_months)} · inmovilizado hasta el{' '}
+                          <strong className="text-slate-300">{formatDate(contract.end_date)}</strong>
+                        </span>
+                      </div>
+                    )}
+
                     {/* Withdrawal Button (Full Width) */}
                     {contract.status === 'activo' && (() => {
                       const days = daysRemaining(contract)
@@ -805,7 +854,7 @@ export default function PortalHomePage() {
                           ) : (
                             <ArrowDownLeft className="w-3.5 h-3.5 text-slate-950" />
                           )}
-                          Solicitar Retiro
+                          {isLockedTerm(contract.term_months) ? 'No renovar al vencimiento' : 'Solicitar Retiro'}
                         </Button>
                       )
                     })()}
@@ -892,17 +941,16 @@ export default function PortalHomePage() {
 
               {/* STEP 1: Simular */}
               {newInvStep === 1 && (() => {
-                const newInvRate = newInvCurrency === 'ARS' ? monthlyYieldConfig.ars_monthly_rate : monthlyYieldConfig.usd_monthly_rate
-                const newInvProjections = [
-                  { months: 1, label: '1 Mes', colorClass: 'bg-blue-500/10 border-blue-500/20 text-blue-400 hover:bg-blue-500/15' },
-                  { months: 3, label: '3 Meses', colorClass: 'bg-emerald-500/10 border-emerald-500/20 text-emerald-400 hover:bg-emerald-500/15' },
-                  { months: 6, label: '6 Meses', colorClass: 'bg-amber-500/10 border-amber-500/20 text-amber-400 hover:bg-amber-500/15' },
-                  { months: 12, label: '12 Meses', colorClass: 'bg-purple-500/10 border-purple-500/20 text-purple-400 hover:bg-purple-500/15' },
-                ].map(p => {
-                  const finalCapital = newInvCapital * Math.pow(1 + newInvRate / 100, p.months)
-                  const gains = finalCapital - newInvCapital
-                  return { ...p, finalCapital, gains }
+                // Cada plazo tiene su tasa: base de la moneda + bonificación
+                // configurada en el panel. Cuanto más largo, mejor rinde.
+                const termCards = enabledTerms(termsConfig).map((t) => {
+                  const rate = rateForTerm(monthlyYieldConfig, termsConfig, newInvCurrency, t.months)
+                  const finalCapital = capitalAtMaturity(newInvCapital, rate, t.months)
+                  return { months: t.months, rate, finalCapital, gains: finalCapital - newInvCapital }
                 })
+                const baseRate = termCards.find((c) => c.months === 1)?.rate ?? 0
+                const selected = termCards.find((c) => c.months === newInvTerm) ?? termCards[0]
+                const newInvRate = selected?.rate ?? baseRate
 
                 return (
                   <div className="space-y-6">
@@ -952,41 +1000,92 @@ export default function PortalHomePage() {
                       </div>
                     </div>
 
-                    <div className="p-4 rounded-xl bg-white/5 border border-white/5 flex justify-between text-xs items-center">
-                      <span className="text-slate-400">Rendimiento Mensual de la Inversión:</span>
-                      <span className="text-emerald-400 font-bold text-sm">
-                        {newInvRate}%
-                      </span>
-                    </div>
-
-                    {/* Projections layout */}
-                    <div className="space-y-3">
-                      <h4 className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Proyección de Capital Proyectado</h4>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                        {newInvProjections.map((p) => (
-                          <div
-                            key={p.months}
-                            className={`p-4 rounded-xl border flex flex-col justify-between h-[110px] ${p.colorClass}`}
-                          >
-                            <span className="text-[9px] uppercase font-bold tracking-wider opacity-85">{p.label}</span>
-                            <div>
-                              <div className="text-sm font-extrabold font-mono leading-none">
-                                {formatCurrency(p.finalCapital, newInvCurrency)}
-                              </div>
-                              <div className="text-[10px] opacity-75 mt-1 font-mono text-right">
-                                +{formatCurrency(p.gains, newInvCurrency)}
-                              </div>
-                            </div>
-                          </div>
-                        ))}
+                    {/* Selector de plazo, al estilo plazo fijo de home banking */}
+                    <div className="space-y-3" role="radiogroup" aria-label="Plazo de la inversión">
+                      <div className="flex items-baseline justify-between gap-3">
+                        <h4 className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
+                          Elegí el plazo
+                        </h4>
+                        <span className="text-[11px] text-slate-500">
+                          A más plazo, mejor tasa
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                        {termCards.map((card) => {
+                          const active = card.months === newInvTerm
+                          const bonus = Math.round((card.rate - baseRate) * 100) / 100
+                          return (
+                            <button
+                              key={card.months}
+                              type="button"
+                              role="radio"
+                              aria-checked={active}
+                              onClick={() => setNewInvTerm(card.months)}
+                              className={`relative p-4 rounded-xl border text-left transition-all ${
+                                active
+                                  ? 'bg-blue-500/15 border-blue-400 ring-1 ring-blue-400/50'
+                                  : 'bg-white/5 border-white/10 hover:bg-white/10 hover:border-white/20'
+                              }`}
+                            >
+                              {bonus > 0 && (
+                                <span className="absolute -top-2 right-3 px-1.5 py-0.5 rounded-md bg-emerald-500 text-[9px] font-bold text-slate-950">
+                                  +{bonus.toLocaleString('es-AR')} pts
+                                </span>
+                              )}
+                              <span className={`block text-[11px] font-semibold ${active ? 'text-blue-300' : 'text-slate-400'}`}>
+                                {termLabel(card.months)}
+                              </span>
+                              <span className={`block text-2xl font-extrabold leading-tight mt-1 ${active ? 'text-white' : 'text-slate-200'}`}>
+                                {card.rate.toLocaleString('es-AR')}%
+                              </span>
+                              <span className="block text-[10px] text-slate-500">mensual</span>
+                              <span className="block mt-3 text-xs font-mono font-bold text-slate-200">
+                                {formatCurrency(card.finalCapital, newInvCurrency)}
+                              </span>
+                              <span className="block text-[10px] font-mono text-emerald-400/90">
+                                +{formatCurrency(card.gains, newInvCurrency)}
+                              </span>
+                            </button>
+                          )
+                        })}
                       </div>
                     </div>
+
+                    {/* Resumen del plazo elegido: lo que se gana y lo que se compromete */}
+                    {selected && (
+                      <div className="p-4 rounded-xl bg-white/5 border border-white/10 space-y-2 text-xs">
+                        <div className="flex justify-between items-center">
+                          <span className="text-slate-400">Tasa mensual del plazo elegido</span>
+                          <span className="text-blue-300 font-bold text-sm">{newInvRate.toLocaleString('es-AR')}%</span>
+                        </div>
+                        <div className="flex justify-between items-center">
+                          <span className="text-slate-400">Al vencimiento ({termLabel(selected.months)}) recibís</span>
+                          <span className="text-slate-100 font-bold font-mono">
+                            {formatCurrency(selected.finalCapital, newInvCurrency)}
+                          </span>
+                        </div>
+                        {isLockedTerm(selected.months) ? (
+                          <p className="flex gap-2 items-start pt-2 border-t border-white/5 text-amber-300/90 leading-relaxed">
+                            <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                            <span>
+                              El capital queda inmovilizado {termLabel(selected.months)}, hasta el{' '}
+                              {formatDate(termEndDate(newInvStartDate, selected.months))}. Podés pedir que no se
+                              renueve, pero el pago se hace al vencimiento.
+                            </span>
+                          </p>
+                        ) : (
+                          <p className="pt-2 border-t border-white/5 text-slate-500 leading-relaxed">
+                            Plazo mensual: sin inmovilización. Se renueva solo cada 30 días si no pedís el retiro.
+                          </p>
+                        )}
+                      </div>
+                    )}
 
                     <Button
                       onClick={() => setNewInvStep(2)}
                       className="w-full bg-gradient-to-r from-emerald-500 to-emerald-600 text-slate-950 font-bold py-5 rounded-xl flex items-center justify-center gap-2"
                     >
-                      Continuar a Datos de Inversión <ChevronRight className="w-4 h-4" />
+                      Continuar con {termLabel(newInvTerm)} <ChevronRight className="w-4 h-4" />
                     </Button>
                   </div>
                 )
@@ -1026,15 +1125,9 @@ export default function PortalHomePage() {
                       />
                     </div>
                     <div className="space-y-1.5">
-                      <Label>Primer Vencimiento (30 días corridos, ajustado a día hábil)</Label>
+                      <Label>Vencimiento del plazo ({termLabel(newInvTerm)}, ajustado a día hábil)</Label>
                       <Input
-                        value={(() => {
-                          const start = new Date(newInvStartDate + 'T12:00:00')
-                          const end = new Date(start)
-                          end.setDate(end.getDate() + 30)
-                          const adjusted = adjustToNextBusinessDay(end.toISOString().split('T')[0])
-                          return formatDate(adjusted)
-                        })()}
+                        value={formatDate(termEndDate(newInvStartDate, newInvTerm))}
                         disabled
                         className="bg-white/5 border-white/10 text-slate-400"
                       />
@@ -1043,10 +1136,12 @@ export default function PortalHomePage() {
 
                   <div className="p-4 rounded-xl bg-white/5 border border-white/5 text-xs space-y-1">
                     <div className="flex justify-between">
+                      <span className="text-slate-400">Plazo elegido:</span>
+                      <span className="text-slate-200 font-bold">{termLabel(newInvTerm)}</span>
+                    </div>
+                    <div className="flex justify-between">
                       <span className="text-slate-400">Tasa Mensual Fija Aplicable:</span>
-                      <span className="text-emerald-400 font-bold">
-                        {newInvCurrency === 'ARS' ? monthlyYieldConfig.ars_monthly_rate : monthlyYieldConfig.usd_monthly_rate}%
-                      </span>
+                      <span className="text-emerald-400 font-bold">{selectedTermRate.toLocaleString('es-AR')}%</span>
                     </div>
                   </div>
 
@@ -1082,10 +1177,14 @@ export default function PortalHomePage() {
                               nombre_cliente: profile?.full_name || 'PENDIENTE DE REGISTRO',
                               dni_cliente: profile?.cuit || 'PENDIENTE DE REGISTRO',
                               domicilio_cliente: profile?.address || 'PENDIENTE DE REGISTRO',
-                              moneda: newInvCurrency === 'ARS' ? 'PESOS' : 'DÓLARES',
-                              monto_inicial: newInvCapital.toString(),
-                              monto_letras: numberToWords(newInvCapital).toUpperCase() + ' ' + (newInvCurrency === 'ARS' ? 'PESOS' : 'DÓLARES'),
-                              tasa_mensual: (newInvCurrency === 'ARS' ? monthlyYieldConfig.ars_monthly_rate : monthlyYieldConfig.usd_monthly_rate).toString(),
+                              moneda: newInvCurrency === 'ARS' ? '$ ARS' : 'US$',
+                              monto_inicial: formatCurrency(newInvCapital, newInvCurrency),
+                              monto_letras: amountInWords(newInvCapital, newInvCurrency),
+                              tasa_mensual: selectedTermRate.toString(),
+                              plazo_meses: String(newInvTerm),
+                              plazo_texto: termLabel(newInvTerm),
+                              fecha_vencimiento: formatDate(termEndDate(newInvStartDate, newInvTerm)),
+                              condicion_plazo: termConditionText(newInvTerm, formatDate(termEndDate(newInvStartDate, newInvTerm))),
                               fecha_inicio: formatDate(newInvStartDate),
                               fecha_firma: formatDate(new Date().toISOString()),
                               hora_firma: new Date().toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' }),
@@ -1160,16 +1259,14 @@ export default function PortalHomePage() {
             {valType === 'vehiculo' ? (
               // VEHICLE FORM
               <div className="space-y-3">
-                <div className="space-y-1.5">
-                  <Label>Marca y Modelo</Label>
-                  <Input
-                    required
-                    placeholder="Toyota Corolla XEI 2020"
-                    value={vehBrandModel}
-                    onChange={(e) => setVehBrandModel(e.target.value)}
-                    className="bg-input/50"
-                  />
-                </div>
+                {/* Precio de revista InfoAuto como base de la tasación */}
+                <VehicleModelSearch
+                  brandModel={vehBrandModel}
+                  onBrandModelChange={setVehBrandModel}
+                  onYearChange={setVehYear}
+                  onMarketChange={setVehMarket}
+                  audience="investor"
+                />
                 <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1.5">
                     <Label>Año de Fabricación</Label>

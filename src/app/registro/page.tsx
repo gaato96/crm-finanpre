@@ -25,6 +25,7 @@ import {
 } from 'lucide-react'
 import { formatCurrency } from '@/lib/helpers'
 import { checkPassword } from '@/lib/password'
+import { isValidCuit } from '@/lib/argentina'
 import { PasswordField } from '@/components/PasswordField'
 
 export default function RegistroPage() {
@@ -97,6 +98,13 @@ export default function RegistroPage() {
 
     if (cleanCuit.length !== 11) {
       setError('El CUIT debe tener 11 dígitos.')
+      setLoading(false)
+      return
+    }
+
+    // El CUIT va al contrato que se firma: se controla el dígito verificador
+    if (!isValidCuit(cleanCuit)) {
+      setError('El CUIT no es válido: revisá que esté bien escrito (el último dígito no coincide).')
       setLoading(false)
       return
     }

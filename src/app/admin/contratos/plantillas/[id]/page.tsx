@@ -11,7 +11,8 @@ import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { Badge } from '@/components/ui/badge'
 import { cn } from '@/lib/utils'
-import { fillContractTemplate, formatCurrency, numberToWords, formatDate } from '@/lib/helpers'
+import { fillContractTemplate, formatCurrency, amountInWords, formatDate } from '@/lib/helpers'
+import { termConditionText, termEndDate } from '@/lib/terms'
 import type { TemplateType } from '@/lib/types'
 import {
   ArrowLeft,
@@ -45,6 +46,10 @@ const AVAILABLE_VARIABLES: { key: string; label: string }[] = [
   { key: 'monto_inicial', label: 'Monto' },
   { key: 'monto_letras', label: 'Monto en letras' },
   { key: 'tasa_mensual', label: 'Tasa mensual' },
+  { key: 'plazo_texto', label: 'Plazo (ej: 6 meses)' },
+  { key: 'plazo_meses', label: 'Plazo en meses (número)' },
+  { key: 'fecha_vencimiento', label: 'Fecha de vencimiento' },
+  { key: 'condicion_plazo', label: 'Cláusula de inmovilización' },
   { key: 'fecha_firma', label: 'Fecha de firma' },
   { key: 'hora_firma', label: 'Hora de firma' },
   { key: 'ip_firma', label: 'IP del firmante' },
@@ -156,8 +161,12 @@ export default function PlantillaEditorPage() {
       fecha_inicio: formatDate(new Date().toISOString()),
       moneda: '$ ARS',
       monto_inicial: formatCurrency(1500000, 'ARS'),
-      monto_letras: numberToWords(1500000).toUpperCase() + ' PESOS',
-      tasa_mensual: '8.5',
+      monto_letras: amountInWords(1500000, 'ARS'),
+      tasa_mensual: '9.1',
+      plazo_texto: '6 meses',
+      plazo_meses: '6',
+      fecha_vencimiento: formatDate(termEndDate(new Date().toISOString().slice(0, 10), 6)),
+      condicion_plazo: termConditionText(6, formatDate(termEndDate(new Date().toISOString().slice(0, 10), 6))),
       fecha_firma: formatDate(new Date().toISOString()),
       hora_firma: '12:00',
       ip_firma: '186.22.0.1',

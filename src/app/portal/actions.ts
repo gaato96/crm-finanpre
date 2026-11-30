@@ -1,7 +1,13 @@
 'use server'
 
 import { getServiceClient, getCurrentUser } from '@/lib/auth-guard'
-import { adjustToNextBusinessDay } from '@/lib/helpers'
+import {
+  enabledTerms,
+  normalizeBaseRates,
+  normalizeTermsConfig,
+  rateForTerm,
+  termEndDate,
+} from '@/lib/terms'
 
 /** Días antes del vencimiento en los que ya no se admite solicitud de retiro. */
 const WITHDRAWAL_LOCK_DAYS = 12
@@ -36,7 +42,7 @@ export async function requestWithdrawal(contractId: string) {
 
     const { data: contract, error } = await admin
       .from('contracts')
-      .select('id, client_id, status, end_date, kind, currency')
+      .select('id, client_id, status, end_date, kind, currency, term_months')
       .eq('id', contractId)
       .single()
 
@@ -82,7 +88,15 @@ export async function requestWithdrawal(contractId: string) {
       metadata: { requested_at: now, source: 'portal', accrued_amount: accrued ?? null },
     })
 
-    return { success: true, amount: accrued ?? null }
+    // En un plazo inmovilizado, pedir el retiro significa "no renovar": el
+    // pago se hace al vencimiento, no ahora.
+    const isLocked = (contract.term_months ?? 1) > 1
+    return {
+      success: true,
+      amount: accrued ?? null,
+      payoutOnMaturity: isLocked,
+      maturityDate: contract.end_date,
+    }
   } catch (err: any) {
     return { error: err?.message || 'Error inesperado al procesar la solicitud.' }
   }
@@ -97,12 +111,15 @@ export async function createSelfServiceInvestment(input: {
   currency: 'ARS' | 'USD'
   capital: number
   startDate: string
+  /** Plazo elegido en meses. Debe ser uno de los habilitados en el panel. */
+  termMonths?: number
 }) {
   try {
     const user = await requireUser()
     const admin = getServiceClient()
 
     const { currency, capital, startDate } = input
+    const termMonths = Math.round(Number(input.termMonths ?? 1))
 
     if (currency !== 'ARS' && currency !== 'USD') {
       return { error: 'Moneda inválida.' }
@@ -142,15 +159,24 @@ export async function createSelfServiceInvestment(input: {
       }
     }
 
-    // Tasa vigente definida por el administrador
-    const { data: yieldSetting } = await admin
+    // Tasa vigente: base de la moneda + bonificación del plazo elegido.
+    // Se calcula acá con la configuración del panel; el navegador sólo dice
+    // qué plazo quiere, nunca qué tasa le corresponde.
+    const { data: settings } = await admin
       .from('system_settings')
-      .select('value')
-      .eq('key', 'monthly_yield_config')
-      .maybeSingle()
+      .select('key, value')
+      .in('key', ['monthly_yield_config', 'investment_terms'])
 
-    const rates = (yieldSetting?.value ?? {}) as { ars_monthly_rate?: number; usd_monthly_rate?: number }
-    const monthlyRate = currency === 'ARS' ? (rates.ars_monthly_rate ?? 8.5) : (rates.usd_monthly_rate ?? 5.0)
+    const byKey = Object.fromEntries((settings ?? []).map((r) => [r.key, r.value]))
+    const baseRates = normalizeBaseRates(byKey.monthly_yield_config)
+    const termsConfig = normalizeTermsConfig(byKey.investment_terms)
+
+    const allowedTerms = enabledTerms(termsConfig).map((t) => t.months)
+    if (!allowedTerms.includes(termMonths)) {
+      return { error: 'El plazo elegido no está disponible. Elegí otro de la lista.' }
+    }
+
+    const monthlyRate = rateForTerm(baseRates, termsConfig, currency, termMonths)
 
     // Plantilla de inversión activa
     const { data: template } = await admin
@@ -162,15 +188,15 @@ export async function createSelfServiceInvestment(input: {
       .limit(1)
       .maybeSingle()
 
-    const end = new Date(start)
-    end.setDate(end.getDate() + 30)
-    const endDate = adjustToNextBusinessDay(end.toISOString().split('T')[0])
+    // 30 días por mes de plazo, como un plazo fijo, corrido a día hábil
+    const endDate = termEndDate(startDate, termMonths)
 
     const { data: contract, error: insertError } = await admin
       .from('contracts')
       .insert({
         client_id: user.id,
         kind: 'inversion',
+        term_months: termMonths,
         initial_capital: capital,
         current_capital: capital,
         currency,
@@ -188,10 +214,10 @@ export async function createSelfServiceInvestment(input: {
     await admin.from('contract_events').insert({
       contract_id: contract.id,
       event_type: 'sent',
-      metadata: { client_created: true, source: 'portal' },
+      metadata: { client_created: true, source: 'portal', term_months: termMonths, monthly_rate: monthlyRate },
     })
 
-    return { success: true, signToken: contract.sign_token, monthlyRate, endDate }
+    return { success: true, signToken: contract.sign_token, monthlyRate, endDate, termMonths }
   } catch (err: any) {
     return { error: err?.message || 'Error inesperado al generar el contrato.' }
   }

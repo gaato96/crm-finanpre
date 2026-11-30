@@ -35,7 +35,8 @@ Los scripts de `supabase/` se ejecutan **en orden** desde el SQL Editor de Supab
 | 11 | `v12_migration.sql` | **Tipos de crédito, fecha de pago elegible, desglose capital/interés, índices** |
 | 12 | `v13_migration.sql` | Cierre de fugas públicas: RPC de firma, ajustes públicos y bloqueo de escritura del inversor |
 | 13 | `v14_migration.sql` | Rol fijo en el registro público, freno a la escalada de privilegios, plantillas visibles al firmante y cierre de la subida anónima al bucket |
-| 14 | `v15_migration.sql` | **Separación inversión/crédito (`contracts.kind`), libro mayor, tareas diarias, operaciones transaccionales, bucket privado y vista `clients_overview`** |
+| 14 | `v15_migration.sql` | Separación inversión/crédito (`contracts.kind`), libro mayor, tareas diarias, operaciones transaccionales, bucket privado y vista `clients_overview` |
+| 15 | `v16_migration.sql` | **Plazos de inversión (`contracts.term_months`) con tasa por plazo, rescate anticipado y cupo diario del asistente IA** |
 
 > Cada migración debe ejecutarse **antes** de desplegar el código que la usa. `v14` es
 > especialmente importante: sin ella, cualquiera puede registrarse con rol de administrador.
@@ -56,6 +57,42 @@ Elegí **una** de las dos opciones:
    final de `supabase/v15_migration.sql`.
 
 Un administrador también puede forzar la corrida con un `POST` a esa misma ruta.
+
+## Plazos de inversión
+
+Como un plazo fijo: el inversor elige 1, 3, 6 o 12 meses (o los que se configuren) y
+cuanto más largo el plazo, mayor la tasa mensual. Cada mes de plazo son 30 días.
+
+- La tasa de cada plazo es la **tasa base de la moneda + una bonificación** en puntos
+  porcentuales, editable en Configuración → Plazos de Inversión. Así, si cambia la base,
+  todos los plazos se mueven juntos.
+- El plazo de 1 mes no inmoviliza el capital. Los demás sí: el inversor puede pedir que
+  no se renueve, pero cobra al vencimiento. Pagar antes es un **rescate anticipado** que
+  sólo autoriza un administrador y queda registrado como tal.
+- La lógica está en [`src/lib/terms.ts`](src/lib/terms.ts). El servidor calcula la tasa:
+  el navegador sólo indica el plazo elegido.
+
+## Asistente IA del portal
+
+Chat para inversores que responde **sólo** sobre el funcionamiento de RENDIMAX y se niega
+a cualquier otro tema. Usa Claude (`claude-opus-5-5`, esfuerzo bajo) con la API de Anthropic.
+
+- El conocimiento y las reglas viven en [`src/lib/assistant/knowledge.ts`](src/lib/assistant/knowledge.ts).
+  **Si cambia una regla del sistema, hay que actualizarla ahí**: el asistente sólo sabe lo que dice ese archivo.
+- Los datos de la cuenta los arma el servidor en cada consulta (sin CUIT, domicilio ni teléfono).
+- Cupo diario por inversor (`ASSISTANT_DAILY_LIMIT`, 30 por defecto), con consumo de tokens en `assistant_usage`.
+- Prueba de alcance (unos centavos por corrida): `node scripts/test-assistant-scope.ts`
+
+## Tasación con InfoAuto
+
+La tasación de autos toma como base el **precio de revista de InfoAuto** del modelo y año
+elegidos, y lo ajusta por kilometraje, choques, motor y batería. Sin credenciales de
+InfoAuto (`INFOAUTO_USERNAME` / `INFOAUTO_PASSWORD`) usa la estimación por segmento.
+
+InfoAuto no publica su documentación: se confirmó la existencia de `/cars/auth/login`,
+`/cars/pub/brands/` y `/cars/pub/search/`, pero las rutas de precios y los nombres de los
+campos se van a ajustar con la documentación que entregan al contratar. Todo eso está
+concentrado en [`src/lib/infoauto.ts`](src/lib/infoauto.ts).
 
 ## Libro mayor
 

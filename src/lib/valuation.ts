@@ -97,7 +97,21 @@ export interface ValuationResult {
   saleabilityScore: number
   saleabilityLabel: 'Alta' | 'Media' | 'Baja'
   saleabilityReasons: string[]
+  /** De dónde salió el precio de partida (sólo vehículos). */
+  baseSource?: 'infoauto' | 'estimado'
+  /** Precio de partida antes de ajustar por estado, en USD. */
+  basePrice?: number
 }
+
+/** Precio de revista del modelo y año exactos, ya convertido a USD. */
+export interface MarketReference {
+  priceUsd: number
+  /** Texto para mostrar, ej: "Volkswagen Gol Trend 1.6 · 2018". */
+  label: string
+}
+
+/** Kilometraje anual "normal" contra el que se compara el auto. */
+const EXPECTED_KM_PER_YEAR = 15_000
 
 // ──────────────────────────────────────────
 // SEGMENTO DEL VEHÍCULO
@@ -189,10 +203,15 @@ export function detectVehicleSegment(brandModel: string): VehicleSegment & { mat
  */
 export function calculateVehicleValuation(
   details: VehicleDetails,
-  config: ValuationConfig = DEFAULT_VALUATION_CONFIG
+  config: ValuationConfig = DEFAULT_VALUATION_CONFIG,
+  market?: MarketReference | null
 ): ValuationResult {
   const currentYear = new Date().getFullYear()
   const age = Math.max(0, currentYear - details.year)
+
+  if (market && market.priceUsd > 0) {
+    return valueFromMarketPrice(details, config, market, age)
+  }
 
   // Precio base según el segmento del vehículo.
   //
@@ -246,11 +265,84 @@ export function calculateVehicleValuation(
   if (score >= 80) label = 'Alta';
   else if (score <= 49) label = 'Baja';
 
+  reasons.push('Precio estimado por segmento: sin precio de revista. Conviene validarlo con InfoAuto.')
+
   return {
     estimatedValue: Math.round(Math.max(1000, price)),
     saleabilityScore: score,
     saleabilityLabel: label,
-    saleabilityReasons: reasons
+    saleabilityReasons: reasons,
+    baseSource: 'estimado',
+    basePrice: Math.round(config.vehicle.basePrice * segment.multiplier),
+  }
+}
+
+/**
+ * Tasación a partir del precio de revista de InfoAuto.
+ *
+ * El precio de revista ya corresponde al modelo, la versión y el año, así que
+ * NO se vuelve a depreciar por antigüedad ni por segmento: sólo se ajusta por
+ * el estado particular del auto.
+ *
+ * Los descuentos de la configuración están cargados en USD sobre un auto de
+ * referencia (`basePrice`). Acá se usan como PORCENTAJE de ese auto: un choque
+ * grave que en la configuración resta US$4.800 sobre US$12.000 resta el 40%,
+ * tanto si el auto vale US$5.000 como US$40.000.
+ */
+function valueFromMarketPrice(
+  details: VehicleDetails,
+  config: ValuationConfig,
+  market: MarketReference,
+  age: number
+): ValuationResult {
+  const reference = config.vehicle.basePrice || 12000
+  const pct = (amount: number) => (Number(amount) || 0) / reference
+
+  const reasons: string[] = [
+    `Precio de revista InfoAuto: US$ ${Math.round(market.priceUsd).toLocaleString('es-AR')} (${market.label}).`,
+  ]
+
+  // Kilometraje contra lo esperable para su antigüedad: un auto de 5 años con
+  // 40.000 km vale más que uno igual con 140.000 km.
+  const expectedKm = Math.max(age, 0.5) * EXPECTED_KM_PER_YEAR
+  const kmDelta = details.mileage - expectedKm
+  const kmAdjustment = Math.max(-0.25, Math.min(0.05, (-kmDelta / 10_000) * 0.015))
+  if (Math.abs(kmAdjustment) >= 0.01) {
+    reasons.push(
+      kmAdjustment < 0
+        ? `Kilometraje por encima de lo normal para el año (${Math.round(kmAdjustment * 100)}%).`
+        : `Kilometraje por debajo de lo normal para el año (+${Math.round(kmAdjustment * 100)}%).`
+    )
+  }
+
+  const crashAdj = pct(config.vehicle.crashesDiscounts[details.crashes])
+  const engineAdj = pct(config.vehicle.engineDiscounts[details.engineCondition])
+  const batteryAdj = details.batteryCondition === 'bad' ? pct(config.vehicle.batteryDiscount) : 0
+
+  if (crashAdj < 0) reasons.push(`Choques reportados (${Math.round(crashAdj * 100)}%).`)
+  if (engineAdj < 0) reasons.push(`Estado del motor (${Math.round(engineAdj * 100)}%).`)
+  if (batteryAdj < 0) reasons.push(`Batería a reemplazar (${Math.round(batteryAdj * 100)}%).`)
+
+  // Nunca menos del 20% del valor de revista: el auto sigue teniendo valor de venta
+  const factor = Math.max(0.2, (1 + kmAdjustment) * (1 + crashAdj + engineAdj + batteryAdj))
+  const price = market.priceUsd * factor
+
+  let score = 85 // con precio de revista el valor de venta es más confiable
+  if (age > 15) { score -= 20; reasons.push('Más de 15 años de antigüedad reduce el mercado potencial.') }
+  if (details.crashes === 'major') { score -= 30; reasons.push('Daño mayor reportado dificulta la venta.') }
+  if (details.engineCondition === 'poor') { score -= 30; reasons.push('Motor en mal estado requiere reparación previa a la venta.') }
+  if (kmAdjustment <= -0.15) { score -= 10 }
+
+  score = Math.max(0, Math.min(100, score))
+  const label: 'Alta' | 'Media' | 'Baja' = score >= 80 ? 'Alta' : score <= 49 ? 'Baja' : 'Media'
+
+  return {
+    estimatedValue: Math.round(Math.max(500, price)),
+    saleabilityScore: score,
+    saleabilityLabel: label,
+    saleabilityReasons: reasons,
+    baseSource: 'infoauto',
+    basePrice: Math.round(market.priceUsd),
   }
 }
 

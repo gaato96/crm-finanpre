@@ -16,6 +16,19 @@ import {
   parseDbDate,
   amountInWords,
 } from '@/lib/helpers'
+import {
+  DEFAULT_BASE_RATES,
+  DEFAULT_TERMS_CONFIG,
+  enabledTerms,
+  normalizeBaseRates,
+  normalizeTermsConfig,
+  rateForTerm,
+  termEndDate,
+  termLabel,
+  termConditionText,
+  type BaseRates,
+  type InvestmentTermsConfig,
+} from '@/lib/terms'
 import type { Contract, Profile, ContractTemplate } from '@/lib/types'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -49,6 +62,7 @@ import {
   Percent,
   Trash2,
   MessageCircle,
+  Lock,
 } from 'lucide-react'
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -116,6 +130,10 @@ export default function InversionesPage() {
   const [copiedSigningLink, setCopiedSigningLink] = useState(false)
   /** Error de la última acción sobre un contrato, para no usar alert(). */
   const [actionError, setActionError] = useState<string | null>(null)
+  // Plazo de la inversión y configuración de tasas por plazo del panel
+  const [termMonths, setTermMonths] = useState<number>(1)
+  const [termsConfig, setTermsConfig] = useState<InvestmentTermsConfig>(DEFAULT_TERMS_CONFIG)
+  const [baseRates, setBaseRates] = useState<BaseRates>(DEFAULT_BASE_RATES)
   /** Momento de carga: evita leer el reloj durante el render. */
   const [loadedAt, setLoadedAt] = useState(() => Date.now())
 
@@ -167,7 +185,18 @@ export default function InversionesPage() {
     fetchClients()
     fetchContracts()
     fetchTemplates()
-  }, [fetchClients, fetchContracts, fetchTemplates])
+
+    // Tasas base y plazos configurados en el panel, para sugerir la tasa
+    supabase
+      .from('system_settings')
+      .select('key, value')
+      .in('key', ['monthly_yield_config', 'investment_terms'])
+      .then(({ data }: { data: { key: string; value: unknown }[] | null }) => {
+        const byKey = Object.fromEntries((data ?? []).map((r) => [r.key, r.value]))
+        setBaseRates(normalizeBaseRates(byKey.monthly_yield_config))
+        setTermsConfig(normalizeTermsConfig(byKey.investment_terms))
+      })
+  }, [fetchClients, fetchContracts, fetchTemplates]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -270,6 +299,7 @@ export default function InversionesPage() {
     const insertData: any = {
       client_id: selectedClientId,
       kind: 'inversion',
+      term_months: termMonths,
       asset_id: selectedAssetId || null,
       initial_capital: capitalNum,
       current_capital: capitalNum,
@@ -315,6 +345,7 @@ export default function InversionesPage() {
       const insertData: any = {
         client_id: selectedClientId,
         kind: 'inversion',
+        term_months: termMonths,
         asset_id: selectedAssetId || null,
         initial_capital: capitalNum,
         current_capital: capitalNum,
@@ -382,10 +413,31 @@ export default function InversionesPage() {
     setWithdrawalConfirming(contractId)
     setActionError(null)
 
-    const { data, error } = await supabase.rpc('confirm_withdrawal', {
+    let { data, error } = await supabase.rpc('confirm_withdrawal', {
       p_contract_id: contractId,
       p_amount: null,
+      p_force: false,
     })
+
+    // Plazo inmovilizado que todavía no venció: pagarlo ahora es un rescate
+    // anticipado, y tiene que ser una decisión explícita, no un clic más.
+    if (!error && data?.requires_force) {
+      const contract = contracts.find((c) => c.id === contractId)
+      const ok = confirm(
+        `${data.error}\n\n` +
+          `¿Autorizás un RESCATE ANTICIPADO del plazo de ${termLabel(contract?.term_months ?? 1)}?\n` +
+          'Se paga el capital más el interés devengado a hoy y queda registrado como rescate anticipado.'
+      )
+      if (!ok) {
+        setWithdrawalConfirming(null)
+        return
+      }
+      ;({ data, error } = await supabase.rpc('confirm_withdrawal', {
+        p_contract_id: contractId,
+        p_amount: null,
+        p_force: true,
+      }))
+    }
 
     if (error || data?.error) {
       setActionError(error?.message ?? data.error)
@@ -522,6 +574,10 @@ export default function InversionesPage() {
       monto_inicial: formatCurrency(capitalNum, currency),
       monto_letras: amountInWords(capitalNum, currency),
       tasa_mensual: String(rateNum),
+      plazo_meses: String(termMonths),
+      plazo_texto: termLabel(termMonths),
+      fecha_vencimiento: formatDate(endDate),
+      condicion_plazo: termConditionText(termMonths, formatDate(endDate)),
       fecha_inicio: formatDate(startDate),
       fecha_firma: 'Pendiente de firma',
       hora_firma: '',
@@ -883,6 +939,57 @@ export default function InversionesPage() {
                     </div>
                   </div>
 
+                  {/* Plazo: tasa sugerida = base de la moneda + bonificación del panel */}
+                  <div className="space-y-2">
+                    <Label className="text-xs uppercase tracking-wider text-muted-foreground font-semibold flex items-center gap-1">
+                      <Lock className="w-3 h-3" />
+                      Plazo de la inversión
+                    </Label>
+                    <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="Plazo de la inversión">
+                      {enabledTerms(termsConfig).map((t) => {
+                        const suggested = rateForTerm(baseRates, termsConfig, currency, t.months)
+                        const active = termMonths === t.months
+                        return (
+                          <button
+                            key={t.months}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            onClick={() => {
+                              setTermMonths(t.months)
+                              setRate(String(suggested))
+                              if (!selectedAssetId) setEndDate(termEndDate(startDate, t.months))
+                            }}
+                            className={`px-3 py-2 rounded-lg border text-left transition-all ${
+                              active
+                                ? 'bg-primary/15 border-primary text-primary'
+                                : 'border-border bg-input/30 text-muted-foreground hover:bg-accent/50 hover:text-foreground'
+                            }`}
+                          >
+                            <span className="block text-xs font-semibold">{termLabel(t.months)}</span>
+                            <span className="block text-[10px] opacity-80">{suggested}% mensual</span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                    {(() => {
+                      const suggested = rateForTerm(baseRates, termsConfig, currency, termMonths)
+                      return rateNum > 0 && Math.abs(rateNum - suggested) > 0.001 ? (
+                        <p className="text-[10px] text-amber-400">
+                          La tasa cargada ({rateNum}%) es distinta de la configurada para {termLabel(termMonths)} en{' '}
+                          {currency} ({suggested}%).{' '}
+                          <button
+                            type="button"
+                            onClick={() => setRate(String(suggested))}
+                            className="underline hover:text-amber-300"
+                          >
+                            Usar {suggested}%
+                          </button>
+                        </p>
+                      ) : null
+                    })()}
+                  </div>
+
                   {/* Fechas de Inicio y Vencimiento */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div className="space-y-2">
@@ -897,7 +1004,7 @@ export default function InversionesPage() {
                           const newStart = e.target.value
                           setStartDate(newStart)
                           if (!selectedAssetId) {
-                            setEndDate(adjustToNextBusinessDay(addDays(newStart, 30)))
+                            setEndDate(termEndDate(newStart, termMonths))
                           }
                         }}
                         readOnly={!!selectedAssetId}
@@ -910,7 +1017,7 @@ export default function InversionesPage() {
                     <div className="space-y-2">
                       <Label className="text-xs uppercase tracking-wider text-muted-foreground font-semibold flex items-center gap-1">
                         <Calendar className="w-3 h-3" />
-                        Primer Vencimiento
+                        {termMonths > 1 ? `Vencimiento del plazo (${termLabel(termMonths)})` : 'Primer Vencimiento'}
                       </Label>
                       <input
                         type="date"
@@ -923,7 +1030,9 @@ export default function InversionesPage() {
                   <p className="text-[10px] text-muted-foreground mt-0.5">
                     {selectedAssetId 
                       ? 'La fecha de inicio se calcula al fin de la consignación. El primer vencimiento se puede personalizar.'
-                      : 'Por defecto, el vencimiento es a 30 días, pero podés elegir una fecha personalizada (ej: 35 o 40 días).'}
+                      : termMonths > 1
+                        ? `El capital queda inmovilizado hasta el vencimiento: 30 días por mes de plazo, corrido a día hábil.`
+                        : 'Por defecto, el vencimiento es a 30 días, pero podés elegir una fecha personalizada (ej: 35 o 40 días).'}
                   </p>
 
                   {/* CTA */}
@@ -1507,6 +1616,7 @@ export default function InversionesPage() {
                   setSelectedClientId('')
                   setCapital('')
                   setRate('')
+                  setTermMonths(1)
                   setStartDate(todayISO())
                   setCurrency('ARS')
                 }}

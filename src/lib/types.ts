@@ -81,6 +81,8 @@ export interface Contract {
   client_id: string
   asset_id: string | null
   kind: ContractKind
+  /** Meses que el capital queda inmovilizado (1 = mensual, sin bloqueo). */
+  term_months: number
   initial_capital: number
   current_capital: number | null
   currency: Currency

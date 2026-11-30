@@ -7,6 +7,9 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { DEFAULT_VALUATION_CONFIG, type ValuationConfig } from '@/lib/valuation'
+import { isValidCbu, isValidCuit, isValidCbuAlias, formatCuit } from '@/lib/argentina'
+import { DEFAULT_TERMS_CONFIG, normalizeTermsConfig, type InvestmentTermsConfig } from '@/lib/terms'
+import { TermsEditor } from './TermsEditor'
 import {
   Settings,
   Save,
@@ -48,18 +51,22 @@ export default function ConfiguracionPage() {
     usd_monthly_rate: 5.0
   })
   const [adminWhatsapp, setAdminWhatsapp] = useState('5493815000000')
+  const [termsConfig, setTermsConfig] = useState<InvestmentTermsConfig>(DEFAULT_TERMS_CONFIG)
 
   const supabase = createClient()
 
   useEffect(() => {
     const fetchConfig = async () => {
       setLoading(true)
-      const [valRes, bankRes, yieldRes, whatsappRes] = await Promise.all([
+      const [valRes, bankRes, yieldRes, whatsappRes, termsRes] = await Promise.all([
         supabase.from('system_settings').select('value').eq('key', 'valuation_config').maybeSingle(),
         supabase.from('system_settings').select('value').eq('key', 'bank_transfer_details').maybeSingle(),
         supabase.from('system_settings').select('value').eq('key', 'monthly_yield_config').maybeSingle(),
         supabase.from('system_settings').select('value').eq('key', 'admin_whatsapp').maybeSingle(),
+        supabase.from('system_settings').select('value').eq('key', 'investment_terms').maybeSingle(),
       ])
+
+      setTermsConfig(normalizeTermsConfig(termsRes.data?.value))
 
       if (valRes.data && valRes.data.value) {
         setConfig(valRes.data.value as ValuationConfig)
@@ -80,10 +87,30 @@ export default function ConfiguracionPage() {
   }, [supabase])
 
   const handleSave = async () => {
-    setSaving(true)
     setStatus(null)
 
-    const [valErr, bankErr, yieldErr, whatsappErr] = await Promise.all([
+    // Datos bancarios: o se cargan completos y válidos, o se dejan vacíos.
+    // Es lo que ve el inversor como destino de su transferencia: un CBU con
+    // un dígito cambiado manda la plata a otra cuenta.
+    const bankFilled = Object.values(bankDetails).some((v) => String(v ?? '').trim() !== '')
+    if (bankFilled) {
+      const problems: string[] = []
+      if (!bankDetails.banco?.trim()) problems.push('falta el banco')
+      if (!bankDetails.titular?.trim()) problems.push('falta el titular')
+      if (!isValidCuit(bankDetails.cuit)) problems.push('el CUIT del titular no es válido')
+      if (!isValidCbu(bankDetails.cbu)) problems.push('el CBU/CVU no es válido (22 dígitos con verificador)')
+      if (bankDetails.alias?.trim() && !isValidCbuAlias(bankDetails.alias)) {
+        problems.push('el alias debe tener entre 6 y 20 caracteres (letras, números, puntos o guiones)')
+      }
+      if (problems.length > 0) {
+        setStatus({ type: 'error', message: `Datos bancarios: ${problems.join('; ')}.` })
+        return
+      }
+    }
+
+    setSaving(true)
+
+    const [valErr, bankErr, yieldErr, whatsappErr, termsErr] = await Promise.all([
       supabase.from('system_settings').upsert({
         key: 'valuation_config',
         value: config,
@@ -91,7 +118,13 @@ export default function ConfiguracionPage() {
       }),
       supabase.from('system_settings').upsert({
         key: 'bank_transfer_details',
-        value: bankDetails,
+        value: {
+          banco: bankDetails.banco.trim(),
+          titular: bankDetails.titular.trim(),
+          cuit: formatCuit(bankDetails.cuit),
+          cbu: bankDetails.cbu.replace(/\D/g, ''),
+          alias: bankDetails.alias.trim().toUpperCase(),
+        },
         updated_at: new Date().toISOString(),
       }),
       supabase.from('system_settings').upsert({
@@ -103,7 +136,12 @@ export default function ConfiguracionPage() {
         key: 'admin_whatsapp',
         value: { phone: adminWhatsapp },
         updated_at: new Date().toISOString(),
-      })
+      }),
+      supabase.from('system_settings').upsert({
+        key: 'investment_terms',
+        value: normalizeTermsConfig(termsConfig),
+        updated_at: new Date().toISOString(),
+      }),
     ])
 
     // Se nombra qué falló: un mensaje genérico dejaba al admin sin saber si
@@ -113,6 +151,7 @@ export default function ConfiguracionPage() {
       bankErr.error && 'datos bancarios',
       yieldErr.error && 'rendimiento mensual',
       whatsappErr.error && 'WhatsApp',
+      termsErr.error && 'plazos de inversión',
     ].filter(Boolean)
 
     if (failures.length > 0) {
@@ -626,6 +665,9 @@ export default function ConfiguracionPage() {
         </CardContent>
       </Card>
 
+      {/* Plazos de inversión con bonificación de tasa */}
+      <TermsEditor value={termsConfig} onChange={setTermsConfig} baseRates={monthlyYield} />
+
       {/* WhatsApp Admin + Datos Bancarios */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <Card className="glass-card">
@@ -703,8 +745,12 @@ export default function ConfiguracionPage() {
                   id="bankCuit"
                   value={bankDetails.cuit}
                   onChange={(e) => setBankDetails(p => ({ ...p, cuit: e.target.value }))}
+                  placeholder="30-12345678-9"
                   className="bg-input/50"
                 />
+                {bankDetails.cuit.trim() !== '' && !isValidCuit(bankDetails.cuit) && (
+                  <p className="text-[11px] text-amber-400">El dígito verificador no coincide: revisá el CUIT.</p>
+                )}
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="bankAlias">Alias de Cuenta</Label>
@@ -721,8 +767,18 @@ export default function ConfiguracionPage() {
                   id="bankCbu"
                   value={bankDetails.cbu}
                   onChange={(e) => setBankDetails(p => ({ ...p, cbu: e.target.value }))}
+                  placeholder="22 dígitos"
+                  inputMode="numeric"
                   className="bg-input/50 font-mono"
                 />
+                {bankDetails.cbu.trim() !== '' && !isValidCbu(bankDetails.cbu) && (
+                  <p className="text-[11px] text-amber-400">
+                    CBU/CVU inválido: tiene que tener 22 dígitos y sus verificadores deben coincidir.
+                  </p>
+                )}
+                {isValidCbu(bankDetails.cbu) && (
+                  <p className="text-[11px] text-emerald-400">CBU/CVU válido.</p>
+                )}
               </div>
             </div>
           </CardContent>
