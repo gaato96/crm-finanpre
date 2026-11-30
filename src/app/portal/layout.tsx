@@ -5,6 +5,7 @@ import Link from 'next/link'
 import { usePathname, useRouter } from 'next/navigation'
 import { useAuth } from '@/context/auth-context'
 import { Home, BarChart3, FileText, LogOut, TrendingUp } from 'lucide-react'
+import { InvestorAssistant } from '@/components/InvestorAssistant'
 
 const tabs = [
   { href: '/portal', label: 'Inicio', icon: Home },
@@ -84,6 +85,9 @@ export default function PortalLayout({ children }: { children: ReactNode }) {
       <main className="flex-1 px-4 py-6 max-w-[1140px] mx-auto w-full">
         {children}
       </main>
+
+      {/* Asistente IA: sólo inversores (el servidor lo vuelve a verificar) */}
+      {profile?.role === 'investor' && <InvestorAssistant />}
 
       {/* Bottom Tab Bar */}
       <nav
